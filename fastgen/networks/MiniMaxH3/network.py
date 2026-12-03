@@ -411,6 +411,23 @@ def _align_waveform_length(audio: torch.Tensor, num_samples: int) -> torch.Tenso
     return audio
 
 
+def _video_decoder_input_projection(self: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Keep native FP32 projection math and the rounding before FP32 register concatenation."""
+    with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+        projected = nn.functional.linear(hidden_states.to(self.weight.dtype), self.weight, self.bias)
+    # Native H3 first restores the incoming activation dtype, then concatenates
+    # FP32 register tokens. Preserve both steps; Diffusers 0.42 casts the registers
+    # to the projection output dtype instead of allowing that promotion.
+    return projected.to(hidden_states.dtype).to(self.weight.dtype)
+
+
+def _video_decoder_output_projection(self: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Native H3 also disables autocast for the final pixel projection."""
+    with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+        projected = nn.functional.linear(hidden_states.to(self.weight.dtype), self.weight, self.bias)
+    return projected.to(hidden_states.dtype)
+
+
 class MiniMaxH3VAE(FastGenModule):
     """VAE wrapper for MiniMax-H3's video and audio latents.
 
@@ -440,6 +457,9 @@ class MiniMaxH3VAE(FastGenModule):
         self._video_vae: AutoencoderKLMiniMaxH3 = AutoencoderKLMiniMaxH3.from_pretrained(
             os.path.join(model_root, "vae")
         )
+        decoder = self._video_vae.decoder
+        decoder.proj_in.forward = types.MethodType(_video_decoder_input_projection, decoder.proj_in)
+        decoder.proj_out.forward = types.MethodType(_video_decoder_output_projection, decoder.proj_out)
         if enable_tiling:
             self._video_vae.enable_tiling(
                 tile_sample_min_height=tile_sample_min_size,

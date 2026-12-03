@@ -350,8 +350,8 @@ class Flux2ImageEncoder(FastGenModule):
 
     @property
     def precision_model(self) -> Optional[torch.dtype]:
-        """Honor the released VAE's FP32/``force_upcast`` interface contract."""
-        if getattr(self.vae.config, "force_upcast", False):
+        """Use native FP32 unless a legacy VAE config explicitly disables upcasting."""
+        if getattr(self.vae.config, "force_upcast", True):
             return torch.float32
         return super().precision_model
 

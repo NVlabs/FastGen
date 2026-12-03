@@ -242,7 +242,7 @@ class CMModel(FastGenModel):
 
     def single_train_step(
         self, data: Dict[str, Any], iteration: int
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor | Callable]]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, TensorOrDict | Callable]]:
         """
         Single training step for the CM model.
 
@@ -252,7 +252,7 @@ class CMModel(FastGenModel):
 
         Returns:
             loss_map (dict[str, torch.Tensor]): Dictionary containing the loss values
-            outputs (dict[str, torch.Tensor]): Dictionary containing the network output
+            outputs (dict[str, TensorOrDict | Callable]): Dictionary containing the network output
 
         """
         # Prepare training data and conditions

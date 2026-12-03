@@ -472,3 +472,81 @@ def _tcm_teacher_storage_fsdp_worker(rank, world_size):
 def test_tcm_teacher_preserves_fp32_state_with_fp16_compute_fsdp():
     result = run_distributed_test(_tcm_teacher_storage_fsdp_worker, world_size=2, timeout=120)
     assert result["passed"]
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("expanded", [False, True])
+def test_tcm_blending_preserves_teacher_storage_and_student_backward(multimodal, expanded):
+    """A teacher may return a detached view; blending must not mutate it or the student input."""
+
+    class ViewTeacher(MockNetwork):
+        def forward(self, x_t, t, **kwargs):
+            def view(value):
+                value = value.detach()
+                return value[:1].expand_as(value) if expanded else value
+
+            return per_modality(view, x_t)
+
+    class SquareStudent(MockNetwork):
+        def forward(self, x_t, t, **kwargs):
+            return per_modality(torch.square, x_t)
+
+    value = torch.arange(1.0, 9.0).reshape(4, 2).requires_grad_()
+    state = {"video": value, "audio": (value.detach() + 1).requires_grad_()} if multimodal else value
+    before = per_modality(lambda tensor: tensor.detach().clone(), state)
+    teacher = ViewTeacher(None)
+    student = SquareStudent(None)
+    net = TCMPrecond(teacher, student, transition_t=2.0)
+    t = torch.tensor([1.0, 1.5, 2.5, 3.0])
+    output = net(state, t)
+
+    def check(actual, original, result):
+        torch.testing.assert_close(actual, original, rtol=0, atol=0)
+        target = original.clone()
+        if expanded:
+            target[:2] = original[:1]
+        target[2:] = original[2:].square()
+        torch.testing.assert_close(result, target, rtol=0, atol=0)
+        result.sum().backward()
+        expected_grad = torch.zeros_like(original)
+        expected_grad[2:] = 2 * original[2:]
+        torch.testing.assert_close(actual.grad, expected_grad, rtol=0, atol=0)
+
+    per_modality(check, state, before, output)
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("view", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_tcm_teacher_identity_or_view_remains_gradient_free(multimodal, view, mixed):
+    """The frozen branch must detach even a teacher returning its input or a view."""
+
+    class IdentityTeacher(MockNetwork):
+        def forward(self, x_t, t, **kwargs):
+            return per_modality(lambda value: value.view_as(value) if view else value, x_t)
+
+    class SquareStudent(MockNetwork):
+        def forward(self, x_t, t, **kwargs):
+            return per_modality(torch.square, x_t)
+
+    value = torch.arange(1.0, 9.0).reshape(4, 2).requires_grad_()
+    state = {"video": value, "audio": (value.detach() + 1).requires_grad_()} if multimodal else value
+    net = TCMPrecond(IdentityTeacher(None), SquareStudent(None), transition_t=2.0)
+    time = torch.tensor([1.0, 1.5, 2.5, 3.0]) if mixed else torch.ones(4)
+    output = net(state, time)
+
+    def check(source, result):
+        expected = source.detach().clone()
+        if mixed:
+            expected[2:] = expected[2:].square()
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        assert result.requires_grad == mixed
+        if mixed:
+            result.sum().backward()
+            expected_gradient = torch.zeros_like(source)
+            expected_gradient[2:] = 2 * source.detach()[2:]
+            torch.testing.assert_close(source.grad, expected_gradient, rtol=0, atol=0)
+        else:
+            assert source.grad is None
+
+    per_modality(check, state, output)

@@ -122,7 +122,12 @@ class Kandinsky6TextEncoder(FastGenModule):
         )
         self.text_encoder_2.__class__ = FP32CLIPTextModel
         self.tokenizer = hf_load(
-            AutoProcessor.from_pretrained, model_id_or_local_path, subfolder="tokenizer", revision=revision
+            AutoProcessor.from_pretrained,
+            model_id_or_local_path,
+            subfolder="tokenizer",
+            revision=revision,
+            # The tokenizer subfolder has no model config for AutoTokenizer's type inference.
+            tokenizer_type="qwen2",
         )
         self.tokenizer_2 = hf_load(
             CLIPTokenizer.from_pretrained, model_id_or_local_path, subfolder="tokenizer_2", revision=revision
@@ -151,7 +156,7 @@ class Kandinsky6TextEncoder(FastGenModule):
                         else ROPE_INIT_FUNCTIONS[module.rope_type]
                     )
                     with torch.device("cpu"):
-                        values, module.attention_scaling = initializer(module.config, device="cpu")
+                        values, module.attention_scaling = initializer(module.config)
                     module.inv_freq.copy_(values)
                     module.original_inv_freq.copy_(values)
                 elif type(module).__name__ == "CLIPTextEmbeddings":

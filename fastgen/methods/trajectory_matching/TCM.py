@@ -10,7 +10,17 @@ import torch
 from torch import Tensor
 
 from fastgen.methods import CMModel
-from fastgen.utils.tree_utils import TensorOrDict, assert_same, get_batch_size, get_device, index, per_modality, to_dict
+from fastgen.utils.tensor import expand_like
+from fastgen.utils.tree_utils import (
+    TensorOrDict,
+    assert_same,
+    detach,
+    get_batch_size,
+    get_device,
+    index,
+    per_modality,
+    to_dict,
+)
 from fastgen.utils.distributed.collectives import sync_all, sync_any
 import fastgen.utils.logging_utils as logger
 
@@ -92,18 +102,19 @@ class TCMPrecond(torch.nn.Module):
         # Get teacher network predictions (always needed as base)
         with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
             with torch.no_grad():
-                out_t = self.net_t(x_t, t, condition=condition, **model_kwargs)
+                # no_grad alone does not detach an input or existing view returned by the teacher.
+                out_t = detach(self.net_t(x_t, t, condition=condition, **model_kwargs))
 
         # If some samples are in second stage, get student predictions and blend
         if global_any_second_stage:
             out_s = self.net_s(x_t, t, condition=condition, **model_kwargs)
 
             # Replace teacher outputs with student outputs for second stage samples
-            def blend(teacher: Tensor, student: Tensor) -> Tensor:
-                teacher[second_stage_mask] = student[second_stage_mask]
-                return teacher
-
-            out_t = per_modality(blend, out_t, out_s)
+            out_t = per_modality(
+                lambda teacher, student: torch.where(expand_like(second_stage_mask, student), student, teacher),
+                out_t,
+                out_s,
+            )
 
         return out_t
 
@@ -153,7 +164,7 @@ class TCMModel(CMModel):
 
     def single_train_step(
         self, data: Dict[str, Any], iteration: int
-    ) -> tuple[dict[str, Tensor], dict[str, torch.Tensor | Callable]]:
+    ) -> tuple[dict[str, Tensor], dict[str, TensorOrDict | Callable]]:
         """
         Single training step for the TCM model.
 
@@ -163,7 +174,7 @@ class TCMModel(CMModel):
 
         Returns:
             loss_map (dict[str, torch.Tensor]): Dictionary containing the loss values
-            outputs (dict[str, torch.Tensor]): Dictionary containing the network output
+            outputs (dict[str, TensorOrDict | Callable]): Dictionary containing the network output
 
         """
         # Prepare training data and conditions

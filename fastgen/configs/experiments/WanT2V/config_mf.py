@@ -42,7 +42,6 @@ def create_config():
     # CFG guidance
     config.model.guidance_cfg = Wan.default_guidance_cfg()
     config.model.guidance_cfg.cfg.scale = 3.0
-    config.model.cond_dropout_prob = 0.1
     config.model.precision_amp_jvp = "float32"
     config.model.loss_config.use_cd = True
     config.model.loss_config.norm_method = "poly_1.0"
