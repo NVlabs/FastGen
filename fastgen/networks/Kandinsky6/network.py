@@ -20,6 +20,7 @@ remain authoritative. Discriminators read the fused blocks' video and audio toke
 Secondary-time and causal methods require additional architecture support.
 """
 
+import math
 import types
 from collections.abc import Mapping
 from numbers import Real
@@ -34,9 +35,14 @@ from fastgen.utils.guidance import GuidanceConfig
 from fastgen.utils.tree_utils import tmap
 
 from .precision import install_native_precision, reset_deterministic_buffers, rope_precision_overrides
-from .preprocessors import Kandinsky6TextEncoder, Kandinsky6VAE, audio_shape
+from .preprocessors import Kandinsky6TextEncoder, Kandinsky6VAE, audio_sample_count, audio_shape
 
 MODEL_ID = "kandinskylab/Kandinsky-6.0-Pro-5s-Diffusers"
+
+
+def _validate_scheduler_scale(scale):
+    if not math.isfinite(scale) or not 0 < scale <= torch.finfo(torch.float32).max:
+        raise ValueError("scheduler_scale must be positive, finite and at most the FP32 maximum")
 
 
 def classify_forward(
@@ -155,8 +161,9 @@ class Kandinsky6(FastGenNetwork):
         self.modalities = tuple(modalities)
         if self.modalities not in (("video",), ("video", "audio")):
             raise ValueError("Kandinsky6 supports video or joint video/audio, in that order")
-        if fps <= 0 or scheduler_scale <= 0 or max_sequence_length < 1:
-            raise ValueError("fps, scheduler_scale and max_sequence_length must be positive")
+        _validate_scheduler_scale(scheduler_scale)
+        if not math.isfinite(fps) or fps <= 0 or max_sequence_length < 1:
+            raise ValueError("fps must be finite and positive; max_sequence_length must be positive")
         schedule_kwargs.setdefault("max_t", 1.0)
         super().__init__(net_pred_type="flow", schedule_type="rf", **schedule_kwargs)
         self.model_id_or_local_path = model_id_or_local_path
@@ -192,6 +199,14 @@ class Kandinsky6(FastGenNetwork):
                 f"channels for {config.in_visual_dim} and {config.in_audio_dim} latent channels, a pi-Flow policy of a "
                 "distilled checkpoint; Kandinsky6 supports the flow-matching checkpoints"
             )
+        if image_conditioned and not config.visual_cond:
+            raise ValueError("Image conditioning requires a transformer with visual_cond=True")
+        text_capacity = min(
+            self.transformer.video_text_rope_embeddings.max_pos,
+            self.transformer.audio_text_rope_embeddings.max_pos,
+        )
+        if max_sequence_length > text_capacity:
+            raise ValueError(f"max_sequence_length must not exceed the text RoPE capacity of {text_capacity}")
         install_native_precision(self.transformer)
         self.transformer.forward = types.MethodType(classify_forward, self.transformer)
         if gradient_checkpointing:
@@ -243,7 +258,7 @@ class Kandinsky6(FastGenNetwork):
             # The audio-video loader omits a silent clip's audio. Encode silence of the clip's duration so
             # every rank runs the sharded audio codec and the joint state stays complete.
             video = real_raw["video"]
-            samples = round(video.shape[2] / self.fps * self.audio_sampling_rate)
+            samples = audio_sample_count(video.shape[2], self.fps, self.audio_sampling_rate)
             real_raw = {**real_raw, "audio": video.new_zeros(video.shape[0], samples)}
         return super().encode_real(real_raw)
 
@@ -353,10 +368,14 @@ class Kandinsky6(FastGenNetwork):
             )
             roles = torch.zeros(hidden.shape[:2], device=hidden.device, dtype=torch.long)
             roles[:, -1] = 1
-        mask = torch.zeros_like(hidden[..., :1])
-        if self.image_conditioned:
-            mask[:, -1] = 1
-        hidden = torch.cat((hidden, torch.zeros_like(hidden), mask), dim=-1)
+        if self.transformer.config.visual_cond:
+            mask = torch.zeros_like(hidden[..., :1])
+            if self.image_conditioned:
+                mask[:, -1] = 1
+            hidden = torch.cat((hidden, torch.zeros_like(hidden), mask), dim=-1)
+        timestep = (t * 1000).float()
+        if timestep.ndim == 0:
+            timestep = timestep.expand(video.shape[0])
         dtype = self.precision_model or hidden.dtype
         with torch.autocast(hidden.device.type, dtype=dtype, enabled=dtype in (torch.bfloat16, torch.float16)):
             # Match the native contiguous BSC input and its fused biased-linear CUDA path.
@@ -365,7 +384,7 @@ class Kandinsky6(FastGenNetwork):
                 hidden_states=hidden,
                 encoder_hidden_states=tokens,
                 pooled_projections=pooled,
-                timestep=(t * 1000).float(),
+                timestep=timestep,
                 audio_hidden_states=audio_hidden,
                 visual_rope_pos=positions,
                 encoder_attention_mask=attention_mask,
@@ -421,11 +440,14 @@ class Kandinsky6(FastGenNetwork):
         if use_cfg and neg_condition is None:
             raise ValueError("Kandinsky6 native CFG sampling requires negative conditioning")
         shift = self.scheduler_scale if scheduler_scale is None else scheduler_scale
-        if sample_steps < 1 or shift <= 0:
-            raise ValueError("sample_steps and scheduler_scale must be positive")
+        _validate_scheduler_scale(shift)
+        if sample_steps < 1:
+            raise ValueError("sample_steps must be positive")
         video = noise["video"] if isinstance(noise, Mapping) else noise
         times = torch.linspace(1, 0, sample_steps + 1, device=video.device, dtype=torch.float32)
         times = shift * times / (1 + (shift - 1) * times)
+        # Small shifts can cancel the first denominator; keep native interior rounding.
+        times[0], times[-1] = 1.0, 0.0
         state = tmap(lambda value: self.cast_to_model_precision(value).clone(), noise)
         for time, delta in zip(times[:-1], times.diff()):
             t = time.to(self.noise_scheduler.t_precision).expand(video.shape[0])

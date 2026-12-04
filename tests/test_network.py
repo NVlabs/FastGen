@@ -15685,7 +15685,7 @@ def minimax_checkpoint(tmp_path_factory):
     """Local real weights, with active attention and nonzero register tokens."""
     root = tmp_path_factory.mktemp("minimax_precision")
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(1202)
+        torch.random.default_generator.manual_seed(1202)
         video = AutoencoderKLMiniMaxH3(
             latent_channels=4,
             block_out_channels=(8, 8, 8, 8, 8, 8),
@@ -16085,6 +16085,48 @@ def test_kandinsky6_tail_conditioning_and_shared_time_contract(tmp_path, audio, 
 
 
 @pytest.mark.parametrize("audio", [False, True])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=RunIf(min_gpus=1))])
+def test_kandinsky6_scalar_time_matches_batch_vector(tmp_path, audio, device):
+    net = _tiny_kandinsky6_network(tmp_path, audio=audio, device=device)
+    state, condition = _kandinsky6_inputs(audio=audio, batch_size=2, device=device)
+    scalar = torch.tensor(0.417, dtype=net.noise_scheduler.t_precision, device=device)
+    with torch.no_grad():
+        for prediction in ("flow", "x0"):
+            expected = net(state, scalar.expand(2), condition, fwd_pred_type=prediction)
+            actual = net(state, scalar, condition, fwd_pred_type=prediction)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("audio", [False, True])
+def test_kandinsky6_unconditioned_checkpoint_keeps_video_channels(tmp_path, audio):
+    net = _tiny_kandinsky6_network(tmp_path, audio=audio, visual_cond=False)
+    state, condition = _kandinsky6_inputs(audio=audio)
+    video = state["video"] if audio else state
+    observed = []
+    hook = net.transformer.register_forward_pre_hook(
+        lambda module, args, kwargs: observed.append(kwargs["hidden_states"]), with_kwargs=True
+    )
+    with torch.no_grad():
+        output = net(state, torch.tensor([0.417], dtype=net.noise_scheduler.t_precision), condition)
+    hook.remove()
+    torch.testing.assert_close(observed[0], video.permute(0, 2, 3, 4, 1), atol=0, rtol=0)
+    for value in output.values() if audio else [output]:
+        assert torch.isfinite(value).all()
+    with pytest.raises(ValueError, match="visual_cond"):
+        _tiny_kandinsky6_network(tmp_path, audio=audio, image=True, visual_cond=False)
+
+
+def test_kandinsky6_prompt_length_respects_text_rope_capacity(tmp_path):
+    from fastgen.networks.Kandinsky6.network import Kandinsky6
+
+    _tiny_kandinsky6_network(tmp_path)
+    net = Kandinsky6(str(tmp_path), load_pretrained=False, max_sequence_length=2048)
+    assert net.max_sequence_length == 2048
+    with pytest.raises(ValueError, match="max_sequence_length"):
+        Kandinsky6(str(tmp_path), load_pretrained=False, max_sequence_length=2049)
+
+
+@pytest.mark.parametrize("audio", [False, True])
 def test_kandinsky6_standard_forward_controls(tmp_path, monkeypatch, audio):
     net = _tiny_kandinsky6_network(tmp_path, audio=audio)
     state, condition = _kandinsky6_inputs(audio=audio)
@@ -16462,13 +16504,16 @@ def test_kandinsky6_dmd2_gan_trains_through_both_modalities_teacher_features(tmp
         loss_map, _ = model.single_train_step(data, iteration)
         assert torch.isfinite(loss_map[loss_name]) and loss_map[loss_name].requires_grad
         parameters = [parameter for parameter in trainable.parameters() if parameter.requires_grad]
-        gradients = [
-            gradient
-            for gradient in torch.autograd.grad(loss_map[loss_name], parameters, allow_unused=True)
-            if gradient is not None
-        ]
-        assert gradients and all(torch.isfinite(gradient).all() for gradient in gradients)
-        assert sum(gradient.abs().sum() for gradient in gradients) > 0
+        gradients = dict(zip(parameters, torch.autograd.grad(loss_map[loss_name], parameters, allow_unused=True)))
+        assert all(gradient is None or torch.isfinite(gradient).all() for gradient in gradients.values())
+        groups = (
+            model.discriminator.modality_discs
+            if trainable is model.discriminator
+            else {"video": net.transformer.out_layer.out_layer, "audio": net.transformer.audio_out_layer.out_layer}
+        )
+        for modality, module in groups.items():
+            connected = [gradients[parameter] for parameter in module.parameters() if gradients[parameter] is not None]
+            assert connected and sum(gradient.abs().sum() for gradient in connected) > 0, modality
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -16541,8 +16586,19 @@ def test_kandinsky6_shape_inference_uses_decoded_video_duration(tmp_path):
         net.infer_shape({"video": [16, 31, 60, 108]})
 
 
-def test_kandinsky6_joint_encoding_substitutes_silence_for_clips_without_audio(tmp_path):
+@pytest.mark.parametrize(
+    ("frames", "fps", "samples", "tokens"),
+    [
+        (121, 24, 222337, 218),
+        (121, 121 * 44100 / 222208.25, 222208, 217),
+        (121, 121 * 44100 / 222208.75, 222208, 217),
+        (265, 24000 / 1001, 487424, 476),
+        (265, 23.976, 487424, 476),
+    ],
+)
+def test_kandinsky6_joint_encoding_substitutes_silence_for_clips_without_audio(tmp_path, frames, fps, samples, tokens):
     net = _tiny_kandinsky6_network(tmp_path)
+    net.fps = fps
     encoded = []
 
     class VAE(torch.nn.Module):
@@ -16551,15 +16607,17 @@ def test_kandinsky6_joint_encoding_substitutes_silence_for_clips_without_audio(t
             return data
 
     net.preprocessors["vae"] = VAE()
-    video, audio = torch.randn(1, 3, 121, 8, 8), torch.randn(1, 2, 222337)
+    video, audio = torch.randn(1, 3, frames, 8, 8), torch.randn(1, 2, samples)
     net.encode_real({"video": video})
     net.encode_real({"video": video, "audio": audio})
     silence = encoded[0]["audio"]
     assert encoded[0]["video"] is video and encoded[1]["audio"] is audio
-    assert silence.shape == (1, 222338) and not silence.any()
+    assert silence.shape == (1, samples) and not silence.any()
     # The audio codec pads to whole 1024-sample latents: the silence spans the generated audio.
     assert (
-        math.ceil(silence.shape[-1] / 1024) == net.infer_shape({"video": [16, 31, 60, 108], "audio": None})["audio"][1]
+        math.ceil(silence.shape[-1] / 1024)
+        == net.infer_shape({"video": [16, (frames - 1) // 4 + 1, 60, 108], "audio": None})["audio"][1]
+        == tokens
     )
 
 
@@ -16603,6 +16661,45 @@ def test_kandinsky6_sampler_shares_native_shifted_clock_and_bf16_cfg_rounding(tm
     assert len(observed) == 3 * branches
     torch.testing.assert_close(torch.cat([time for time, _, _ in observed[::branches]]).float(), grid[:-1])
     assert all(not torch.equal(first, condition["reference_latents"]) for _, _, first in observed)
+
+
+@pytest.mark.parametrize("shift", [1e-50, 1e-8, 1e-6, 0.5, 1.0, 5.0])
+def test_kandinsky6_sampler_keeps_finite_endpoints_and_default_grid(tmp_path, shift):
+    net = _tiny_kandinsky6_network(tmp_path)
+    noise, condition = _kandinsky6_inputs()
+    observed = []
+
+    def velocity(self, state, time, condition, **kwargs):
+        observed.append(time.clone())
+        return {name: torch.ones_like(value) for name, value in state.items()}
+
+    net.forward = MethodType(velocity, net)
+    guidance = GuidanceConfig()
+    guidance.cfg.scale = 1.0
+    actual = net.sample(noise, condition, sample_steps=50, guidance_cfg=guidance, scheduler_scale=shift)
+    times = torch.cat(observed)
+    assert times[0] == 1 and torch.isfinite(times).all()
+    assert (times.diff() <= 0).all()
+    for name in noise:
+        torch.testing.assert_close(actual[name], noise[name] - 1, atol=1e-6, rtol=1e-6)
+    if shift == 5.0:
+        native = torch.linspace(1, 0, 51, dtype=torch.float32)
+        native = 5 * native / (1 + 4 * native)
+        torch.testing.assert_close(times.float(), native[:-1], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("shift", [0.0, -1.0, float("nan"), float("inf"), -float("inf"), 1e40])
+def test_kandinsky6_rejects_invalid_sampler_shifts(tmp_path, shift):
+    from fastgen.networks.Kandinsky6.network import Kandinsky6
+
+    net = _tiny_kandinsky6_network(tmp_path)
+    noise, condition = _kandinsky6_inputs()
+    guidance = GuidanceConfig()
+    guidance.cfg.scale = 1.0
+    with pytest.raises(ValueError, match="scheduler_scale"):
+        net.sample(noise, condition, guidance_cfg=guidance, scheduler_scale=shift)
+    with pytest.raises(ValueError, match="scheduler_scale"):
+        Kandinsky6(str(tmp_path), load_pretrained=False, scheduler_scale=shift)
 
 
 def test_kandinsky6_sampler_keeps_an_unprepared_networks_state_dtype(tmp_path):
@@ -16784,6 +16881,32 @@ def test_kandinsky6_video_vae_tiles_cover_unaligned_extents(frames, height, widt
         decoded = vae.decode(latent).sample
     assert latent.shape == (1, 4, (frames - 1) // 4 + 1, height // 8, width // 8)
     assert decoded.shape == video.shape and torch.isfinite(decoded).all()
+
+
+@pytest.mark.parametrize(
+    "device,dtype", [("cpu", torch.float32), pytest.param("cuda", torch.float16, marks=RunIf(min_gpus=1))]
+)
+def test_kandinsky6_video_vae_refreshes_stride_for_equal_tile_sizes(device, dtype):
+    from fastgen.networks.Kandinsky6.vae import AutoencoderKLHunyuanVideo
+
+    vae = (
+        AutoencoderKLHunyuanVideo(
+            latent_channels=4, block_out_channels=(8, 8, 8, 8), layers_per_block=1, norm_num_groups=4
+        )
+        .to(device=device, dtype=dtype)
+        .eval()
+    )
+    reference = copy.deepcopy(vae)
+    video = torch.randn(1, 3, 17, 64, 64, device=device, dtype=dtype)
+    latents = torch.randn(1, 4, 10, 8, 8, device=device, dtype=dtype)
+    with torch.no_grad():
+        expected = reference.decode(latents).sample
+        encoded = vae.encode(video, opt_tiling=False).latent_dist.mode()
+        decoded = vae.decode(latents).sample
+        assert decoded.shape == (1, 3, 37, 64, 64)
+        torch.testing.assert_close(decoded, expected, atol=0, rtol=0)
+        torch.testing.assert_close(vae.decode(latents).sample, expected, atol=0, rtol=0)
+        torch.testing.assert_close(vae.encode(video, opt_tiling=False).latent_dist.mode(), encoded, atol=0, rtol=0)
 
 
 def _save_tiny_kandinsky6_audio_checkpoint(tmp_path):

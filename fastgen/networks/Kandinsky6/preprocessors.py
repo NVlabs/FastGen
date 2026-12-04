@@ -292,6 +292,12 @@ class Kandinsky6VAE(FastGenModule):
         }
 
 
+def audio_sample_count(frames, fps=24.0, sample_rate=44100):
+    """Whole waveform samples, matching the shared audio/video loader's multiplication-first floor."""
+    return int(frames * sample_rate / fps)
+
+
 def audio_shape(video_shape, fps=24.0, sample_rate=44100, hop_length=1024):
     frames = (video_shape[1] - 1) * 4 + 1
-    return [40, math.ceil(frames / fps * sample_rate / hop_length)]
+    samples = audio_sample_count(frames, fps, sample_rate)
+    return [40, (samples + hop_length - 1) // hop_length]

@@ -453,10 +453,9 @@ class FastGenNetwork(FastGenModule, ABC):
     def fully_shard(self, **kwargs):
         """Shard this network's module boundaries with FSDP2.
 
-        ``FastGenNetwork`` derives from ``ABC``, which conflicts with the ``__class__`` reassignment
-        FSDP2 performs on the module it wraps, so subclasses never shard ``self``. They shard the
-        inner module whose ``forward`` is the only entry point (usually ``self.transformer``):
-        convert flag-gated checkpointing first (``apply_fsdp_checkpointing``), then ``fully_shard``
+        Network subclasses shard the inner module whose ``forward`` is the only entry point
+        (usually ``self.transformer``), keeping sampling and conditioning outside that boundary.
+        Convert flag-gated checkpointing first (``apply_fsdp_checkpointing``), then ``fully_shard``
         each block, then the inner root. Plain ``FastGenModule`` subclasses may shard ``self`` when
         their entry points bypass child ``forward`` hooks (``MiniMaxH3VAE``, ``VACEDepthExtractor``).
         """

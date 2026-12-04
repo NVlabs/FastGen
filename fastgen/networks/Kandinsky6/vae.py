@@ -693,8 +693,6 @@ class AutoencoderKLHunyuanVideo(ModelMixin, ConfigMixin):
         self.tile_sample_stride_width = 192
         self.tile_sample_stride_num_frames = 12
 
-        self.tile_size = None
-
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         _, _, num_frames, height, width = x.shape
 
@@ -731,9 +729,7 @@ class AutoencoderKLHunyuanVideo(ModelMixin, ConfigMixin):
         else:
             b, _, f, h, w = x.shape
             tile_size, tile_stride = (b, f, h, w), (f, h, w)
-        if tile_size != self.tile_size:
-            self.tile_size = tile_size
-            self.apply_tiling(tile_size, tile_stride)
+        self.apply_tiling(tile_size, tile_stride)
 
         h = self._encode(x)
 
@@ -779,9 +775,7 @@ class AutoencoderKLHunyuanVideo(ModelMixin, ConfigMixin):
                 otherwise a plain `tuple` is returned.
         """
         tile_size, tile_stride = self.get_dec_optimal_tiling(z.shape)
-        if tile_size != self.tile_size:
-            self.tile_size = tile_size
-            self.apply_tiling(tile_size, tile_stride)
+        self.apply_tiling(tile_size, tile_stride)
 
         decoded = self._decode(z).sample
 
