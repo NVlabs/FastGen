@@ -296,7 +296,6 @@ Kandinsky6Config: DictConfig = L(Kandinsky6)(
     modalities=("video", "audio"),
     image_conditioned=False,
     fps=24.0,
-    scheduler_scale=5.0,
 )
 
 # The public 3B Lite checkpoint shares Pro's architecture family and native generation settings.
@@ -306,7 +305,6 @@ Kandinsky6LiteConfig: DictConfig = L(Kandinsky6)(
     modalities=("video", "audio"),
     image_conditioned=False,
     fps=24.0,
-    scheduler_scale=5.0,
 )
 
 LTX2I2VConfig: DictConfig = L(LTX2)(

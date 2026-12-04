@@ -16661,6 +16661,8 @@ def test_kandinsky6_sampler_shares_native_shifted_clock_and_bf16_cfg_rounding(tm
     assert len(observed) == 3 * branches
     torch.testing.assert_close(torch.cat([time for time, _, _ in observed[::branches]]).float(), grid[:-1])
     assert all(not torch.equal(first, condition["reference_latents"]) for _, _, first in observed)
+    explicit = net.sample(noise, condition, negative, sample_steps=3, guidance_cfg=guidance, shift=5.0)
+    torch.testing.assert_close(explicit, actual, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("shift", [1e-50, 1e-8, 1e-6, 0.5, 1.0, 5.0])
@@ -16676,7 +16678,7 @@ def test_kandinsky6_sampler_keeps_finite_endpoints_and_default_grid(tmp_path, sh
     net.forward = MethodType(velocity, net)
     guidance = GuidanceConfig()
     guidance.cfg.scale = 1.0
-    actual = net.sample(noise, condition, sample_steps=50, guidance_cfg=guidance, scheduler_scale=shift)
+    actual = net.sample(noise, condition, sample_steps=50, guidance_cfg=guidance, shift=shift)
     times = torch.cat(observed)
     assert times[0] == 1 and torch.isfinite(times).all()
     assert (times.diff() <= 0).all()
@@ -16690,16 +16692,12 @@ def test_kandinsky6_sampler_keeps_finite_endpoints_and_default_grid(tmp_path, sh
 
 @pytest.mark.parametrize("shift", [0.0, -1.0, float("nan"), float("inf"), -float("inf"), 1e40])
 def test_kandinsky6_rejects_invalid_sampler_shifts(tmp_path, shift):
-    from fastgen.networks.Kandinsky6.network import Kandinsky6
-
     net = _tiny_kandinsky6_network(tmp_path)
     noise, condition = _kandinsky6_inputs()
     guidance = GuidanceConfig()
     guidance.cfg.scale = 1.0
-    with pytest.raises(ValueError, match="scheduler_scale"):
-        net.sample(noise, condition, guidance_cfg=guidance, scheduler_scale=shift)
-    with pytest.raises(ValueError, match="scheduler_scale"):
-        Kandinsky6(str(tmp_path), load_pretrained=False, scheduler_scale=shift)
+    with pytest.raises(ValueError, match="shift"):
+        net.sample(noise, condition, guidance_cfg=guidance, shift=shift)
 
 
 def test_kandinsky6_sampler_keeps_an_unprepared_networks_state_dtype(tmp_path):

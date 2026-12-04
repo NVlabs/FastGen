@@ -467,7 +467,9 @@ def test_kandinsky6_lite_recipes_mirror_pro_on_the_lite_checkpoint(recipe):
 
     assert lite.model.net.model_id_or_local_path == "kandinskylab/Kandinsky-6.0-Lite-5s-Diffusers"
     assert lite.model.net.revision not in (None, pro.model.net.revision)
-    for field in ("_target_", "modalities", "image_conditioned", "fps", "scheduler_scale"):
+    assert "scheduler_scale" not in pro.model.net
+    assert "scheduler_scale" not in lite.model.net
+    for field in ("_target_", "modalities", "image_conditioned", "fps"):
         assert lite.model.net[field] == pro.model.net[field], field
     for field in ("input_shape", "guidance_cfg", "sample_t_cfg", "student_grid_cfg", "student_sample_type"):
         assert getattr(lite.model, field) == getattr(pro.model, field), field

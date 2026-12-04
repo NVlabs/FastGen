@@ -40,9 +40,9 @@ from .preprocessors import Kandinsky6TextEncoder, Kandinsky6VAE, audio_sample_co
 MODEL_ID = "kandinskylab/Kandinsky-6.0-Pro-5s-Diffusers"
 
 
-def _validate_scheduler_scale(scale):
-    if not math.isfinite(scale) or not 0 < scale <= torch.finfo(torch.float32).max:
-        raise ValueError("scheduler_scale must be positive, finite and at most the FP32 maximum")
+def _validate_shift(shift):
+    if not math.isfinite(shift) or not 0 < shift <= torch.finfo(torch.float32).max:
+        raise ValueError("shift must be positive, finite and at most the FP32 maximum")
 
 
 def classify_forward(
@@ -141,7 +141,6 @@ class Kandinsky6(FastGenNetwork):
         load_pretrained=True,
         gradient_checkpointing=True,
         fps=24.0,
-        scheduler_scale=5.0,
         max_sequence_length=1024,
         **schedule_kwargs,
     ):
@@ -154,14 +153,12 @@ class Kandinsky6(FastGenNetwork):
             load_pretrained: Load the pretrained transformer; otherwise, or under meta init, build it from its config.
             gradient_checkpointing: Checkpoint the transformer blocks' activations.
             fps: Video frame rate, which sets the synchronized audio length.
-            scheduler_scale: Shift of the native sampling time grid.
             max_sequence_length: Maximum number of Qwen prompt tokens.
             **schedule_kwargs: Noise schedule options; ``max_t`` defaults to 1.
         """
         self.modalities = tuple(modalities)
         if self.modalities not in (("video",), ("video", "audio")):
             raise ValueError("Kandinsky6 supports video or joint video/audio, in that order")
-        _validate_scheduler_scale(scheduler_scale)
         if not math.isfinite(fps) or fps <= 0 or max_sequence_length < 1:
             raise ValueError("fps must be finite and positive; max_sequence_length must be positive")
         schedule_kwargs.setdefault("max_t", 1.0)
@@ -170,7 +167,6 @@ class Kandinsky6(FastGenNetwork):
         self.revision = revision
         self.image_conditioned = image_conditioned
         self.fps = fps
-        self.scheduler_scale = scheduler_scale
         self.max_sequence_length = max_sequence_length
         if load_pretrained and not self._is_in_meta_context():
             self.transformer = hf_load(
@@ -427,9 +423,9 @@ class Kandinsky6(FastGenNetwork):
         sample_steps=50,
         sample_type="ode",
         guidance_cfg=None,
-        scheduler_scale=None,
+        shift=5.0,
     ):
-        """Native Euler sampler: ``sample_steps`` steps on the ``scheduler_scale``-shifted grid, constant scalar CFG."""
+        """Native Euler sampler with timestep shift ``shift`` and constant scalar CFG."""
         self._validate_sample_kwargs(sample_type, ("rf",), ("ode",))
         guidance_cfg = guidance_cfg or self.default_guidance_cfg()
         guidance_cfg.validate(supported_terms=("cfg",), network_name="Kandinsky6 native sampler")
@@ -439,8 +435,7 @@ class Kandinsky6(FastGenNetwork):
         use_cfg = scale is not None and abs(scale - 1.0) > 1e-6
         if use_cfg and neg_condition is None:
             raise ValueError("Kandinsky6 native CFG sampling requires negative conditioning")
-        shift = self.scheduler_scale if scheduler_scale is None else scheduler_scale
-        _validate_scheduler_scale(shift)
+        _validate_shift(shift)
         if sample_steps < 1:
             raise ValueError("sample_steps must be positive")
         video = noise["video"] if isinstance(noise, Mapping) else noise
