@@ -66,11 +66,32 @@ def _make_constant_video_frames(values: np.ndarray, height: int = 16, width: int
     return np.repeat(frames, 3, axis=3)
 
 
-def _pcm16_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
+def _pcm16_wav_bytes(samples: np.ndarray, sample_rate: int, channel_mask: Optional[int] = None) -> bytes:
     """Write ``[C, N]`` floats in [-1, 1] as a 16-bit PCM WAV (lossless, layout kept as stored)."""
     import wave
 
     pcm = np.clip(np.round(samples * 32768.0), -32768, 32767).astype("<i2")
+    if channel_mask is not None:
+        import struct
+
+        channels = pcm.shape[0]
+        # WAVE_FORMAT_EXTENSIBLE names the channel layout instead of leaving it for the decoder to guess.
+        fmt = struct.pack(
+            "<HHIIHHHHI",
+            0xFFFE,
+            channels,
+            sample_rate,
+            sample_rate * channels * 2,
+            channels * 2,
+            16,
+            22,
+            16,
+            channel_mask,
+        )
+        fmt += bytes.fromhex("0100000000001000800000aa00389b71")  # PCM subtype GUID
+        data = np.ascontiguousarray(pcm.T).tobytes()
+        payload = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(data)) + data
+        return b"RIFF" + struct.pack("<I", len(payload)) + payload
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(pcm.shape[0])
@@ -100,6 +121,31 @@ def test_decode_aligned_audio_mirrors_reference_channel_handling():
     for channel in range(6):
         assert abs(audio[0, 100 + channel].item() - expected_left[channel]) < 1e-3
         assert abs(audio[1, 100 + channel].item() - expected_right[channel]) < 1e-3
+
+
+@pytest.mark.parametrize("output_format", ["numpy", "torch"])
+def test_decode_aligned_audio_preserves_explicit_seven_one_pcm(output_format):
+    import av
+    from fastgen.datasets.decoders import _decode_aligned_audio
+
+    sr = 16000
+    samples = np.zeros((8, sr), dtype=np.float32)
+    positions = 100 + np.arange(8) * 2100  # Exercise all channels across several decoded audio frames.
+    samples[np.arange(8), positions] = 0.5
+    encoded = _pcm16_wav_bytes(samples, sr, channel_mask=0x63F)
+    with av.open(io.BytesIO(encoded)) as container:
+        assert container.streams.audio[0].codec_context.layout.name == "7.1"
+
+    audio, out_sr = _decode_aligned_audio(encoded, output_format, 1.0, 1, [])
+    assert audio is not None and out_sr == sr
+    assert audio.shape == (2, sr)
+    assert audio.dtype == (torch.float32 if output_format == "torch" else np.float32)
+    assert audio.is_contiguous() if output_format == "torch" else audio.flags.c_contiguous
+    w_main, w_other = 0.5 / 3.121, 0.5 * 0.707 / 3.121
+    expected = np.zeros((2, sr), dtype=np.float32)
+    expected[0, positions] = [w_main, 0, w_other, 0, w_other, 0, w_other, 0]
+    expected[1, positions] = [0, w_main, w_other, 0, 0, w_other, 0, w_other]
+    np.testing.assert_allclose(np.asarray(audio), expected, atol=1e-7, rtol=0)
 
 
 def test_downmix_to_stereo_follows_the_reference_for_every_layout():
