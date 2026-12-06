@@ -219,6 +219,10 @@ class Kandinsky6AudioVAE(FastGenModule):
     def __init__(self, source, revision=None):
         super().__init__()
         self.vae = load_component(MMAudioVAE, source, "audio_vae", revision, torch.float32)
+        # Native loading constructs the STFT window at runtime; exported windows can have different FP32 rounding.
+        mel = self.vae.mel_converter
+        if not mel.hann_window.is_meta:
+            mel.hann_window.copy_(torch.hann_window(mel.n_fft, dtype=torch.float32, device="cpu"))
         normalize_audio_checkpoint(self.vae)
         install_native_audio_math(self.vae)
         self.vocoder = load_component(MMAudioVocoder, source, "vocoder", revision, torch.float32)

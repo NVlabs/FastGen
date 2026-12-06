@@ -16822,6 +16822,10 @@ def test_kandinsky6_composite_codec_preserves_video_audio_precision_and_scaling(
             self.name = name
             self.config = SimpleNamespace(scaling_factor=0.5302 if name == "audio_vae" else 0.476986)
             self.latent_hop_length = 1024
+            if name == "audio_vae":
+                self.mel_converter = torch.nn.Module()
+                self.mel_converter.n_fft = 32
+                self.mel_converter.register_buffer("hann_window", torch.hann_window(32))
 
         def encode(self, value, **kwargs):
             observed.append((self.name, "encode", value.clone(), kwargs))
@@ -16942,7 +16946,13 @@ def test_kandinsky6_real_audio_codec_meta_load_and_waveform_roundtrip(tmp_path, 
     from fastgen.utils.module import materialize_meta_module
 
     checkpoint_vae = _save_tiny_kandinsky6_audio_checkpoint(tmp_path)
+    native_window = torch.hann_window(checkpoint_vae.mel_converter.n_fft)
+    # An exported checkpoint may contain a window rounded by another runtime.
+    window = checkpoint_vae.mel_converter.hann_window
+    window.copy_(torch.nextafter(window, torch.full_like(window, float("inf"))))
+    checkpoint_vae.save_pretrained(tmp_path / "audio_vae")
     reference = Kandinsky6AudioVAE(str(tmp_path))
+    torch.testing.assert_close(reference.vae.mel_converter.hann_window, native_window, atol=0, rtol=0)
     # Native checkpoint loading folds MPConv weight normalization once. Its
     # epsilon makes repeating this operation after a FastGen reload incorrect.
     weight = reference.vae.vae.encoder.conv_in.weight
