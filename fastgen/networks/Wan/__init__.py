@@ -3,5 +3,6 @@
 
 from .network import Wan, WanTextEncoder, WanVideoEncoder
 from .network_pdd import WanPDD
+from .network_ptd import WanPTD
 
-__all__ = ["Wan", "WanTextEncoder", "WanVideoEncoder", "WanPDD"]
+__all__ = ["Wan", "WanTextEncoder", "WanVideoEncoder", "WanPDD", "WanPTD"]

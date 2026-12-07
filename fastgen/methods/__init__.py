@@ -11,6 +11,7 @@ from fastgen.methods.trajectory_matching.KD import KDModel as KDModel
 from fastgen.methods.trajectory_matching.KD import CausalKDModel as CausalKDModel
 from fastgen.methods.trajectory_matching.pdd import PDDModel as PDDModel
 from fastgen.methods.trajectory_matching.pdd import PDDModelMixin as PDDModelMixin
+from fastgen.methods.trajectory_matching.ptd import PTDModel as PTDModel
 
 from fastgen.methods.distribution_matching.dmd2 import DMD2Model as DMD2Model
 from fastgen.methods.distribution_matching.ladd import LADDModel as LADDModel

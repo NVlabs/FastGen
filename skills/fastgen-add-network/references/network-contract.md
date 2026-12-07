@@ -117,6 +117,10 @@ Trace `prepare_batch` and `net_preprocessors` in `model.py`, then `encode_real`,
 - **PDD.** `make_pdd` and `PDDMixin` in [pdd_mixin.py](https://github.com/NVlabs/FastGen/blob/main/fastgen/networks/utils/pdd_mixin.py)
   document the projection and schedule contract their validator enforces; heads index
   the anchored base grid, not the runtime NFE.
+- **PTD.** `make_ptd` and `PTDMixin` in [ptd_mixin.py](https://github.com/NVlabs/FastGen/blob/main/fastgen/networks/utils/ptd_mixin.py)
+  add one adapter set per student-grid interval to a rectified-flow network with a linear
+  output projection; a `PTDSpec` names the adapted layers. Prove that the network with the
+  adapters disabled reproduces the base model.
 - **LoRA.** [lora_utils.py](https://github.com/NVlabs/FastGen/blob/main/fastgen/networks/lora_utils.py) documents adapter
   injection, the shared-base teacher and the distribution, EMA and meta-init
   restrictions; prove that teacher outputs stay fixed after adapter updates.

@@ -16,6 +16,7 @@ Training callbacks for FastGen. All callbacks inherit from `Callback` and hook i
 | [`ForcedWeightNormCallback`](forced_weight_norm.py) | Forced weight normalization (EDM2) |
 | [`CTScheduleCallback`](ct_schedule.py) | Consistency training curriculum schedule |
 | [`CarryCallback`](carry.py) | Atomically carries a method-owned state dictionary across training iterations; validation carry is opt-in |
+| [`InnerLoopCallback`](inner_loop.py) | Checkpoints the Adam moments of a method-owned inner loop (PTD's curvature heads), so a resumed run continues it |
 | [`RankConsistencyCallback`](rank_consistency.py) | Debug aid: checks low-memory XOR fingerprints of buffers and optional replicated parameters across ranks every N iterations |
 
 ## Usage

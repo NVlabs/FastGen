@@ -165,7 +165,7 @@ components and their source READMEs are:
 
 | Category | Methods |
 |----------|---------|
-| **Trajectory Matching** | [CM](https://arxiv.org/abs/2303.01469), [ECT](https://arxiv.org/abs/2406.14548), [sCM](https://arxiv.org/abs/2410.11081), [TCM](https://arxiv.org/abs/2410.14895), [MeanFlow](https://arxiv.org/abs/2505.13447), [AYF](https://arxiv.org/abs/2506.14603), [KD](https://arxiv.org/abs/2101.02388), [CausalKD](https://arxiv.org/abs/2412.07772), [PDD](https://arxiv.org/abs/2607.26004) |
+| **Trajectory Matching** | [CM](https://arxiv.org/abs/2303.01469), [ECT](https://arxiv.org/abs/2406.14548), [sCM](https://arxiv.org/abs/2410.11081), [TCM](https://arxiv.org/abs/2410.14895), [MeanFlow](https://arxiv.org/abs/2505.13447), [AYF](https://arxiv.org/abs/2506.14603), [KD](https://arxiv.org/abs/2101.02388), [CausalKD](https://arxiv.org/abs/2412.07772), [PDD](https://arxiv.org/abs/2607.26004), [PTD](https://arxiv.org/abs/2610.11498) |
 | **Distribution Matching** | [DMD2](https://arxiv.org/abs/2405.14867), [f-Distill](https://arxiv.org/abs/2502.15681), [Phased DMD](https://arxiv.org/abs/2510.27684), [LADD](https://arxiv.org/abs/2403.12015), [AnyFlow](https://arxiv.org/abs/2605.13724), [CausVid](https://arxiv.org/abs/2412.07772), [Self-Forcing](https://arxiv.org/abs/2506.08009), [Causal-Forcing](https://arxiv.org/abs/2602.02214) |
 | **Fine-Tuning** | [SFT](https://arxiv.org/abs/2006.11239), [CausalSFT (diffusion/teacher forcing)](https://arxiv.org/abs/2412.07772) |
 
