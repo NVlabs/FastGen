@@ -21,7 +21,7 @@ preprocessing, precision, conditioning and the module lifecycle.
   student grid, chosen by its primary schedule. Different noise curves do not imply
   independent clocks; build sampler and training times in `t_precision` and adapt the
   upstream embedding dtype inside the network.
-- **Loss balance.** Multimodal support is method-specific: SFT, PDD, PTD and DMD2 sum
+- **Loss balance.** Multimodal support is method-specific: SFT, PDD and DMD2 sum
   per-modality losses, while methods that index tensors directly stay unimodal. The
   reference's units, normalisation and reduction define the weighting; more elements do
   not weigh more when each modality is mean-reduced.
