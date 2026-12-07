@@ -686,6 +686,36 @@ def test_sampling_uses_the_expert_that_owns_each_interval(sample_type):
         assert not torch.equal(sample, model.generator_fn(net, noise))
 
 
+@pytest.mark.parametrize(
+    ("timesteps", "experts", "indices", "steps", "expected"),
+    [
+        # Six experts sampled with fewer steps: each interval starts on a base node, owned by that node's expert.
+        ([0.999, 0.9, 0.8, 0.6, 0.4, 0.2, 0.0], 6, {4: [0, 1, 2, 5, 6]}, 4, [0, 1, 2, 5]),
+        ([0.999, 0.9, 0.8, 0.6, 0.4, 0.2, 0.0], 6, {4: [0, 1, 2, 5, 6]}, 3, [0, 2, 4]),
+        ([0.999, 0.9, 0.8, 0.6, 0.4, 0.2, 0.0], 6, {4: [0, 1, 2, 5, 6]}, 6, [0, 1, 2, 3, 4, 5]),
+        # Two experts on unequal parts of a four-interval base grid, sampled on the whole base grid.
+        ([0.999, 0.9, 0.6, 0.3, 0.0], 2, {2: [0, 1, 4]}, 2, [0, 1]),
+        ([0.999, 0.9, 0.6, 0.3, 0.0], 2, {2: [0, 1, 4]}, 4, [0, 1, 1, 1]),
+    ],
+)
+def test_sampling_on_an_anchored_grid_follows_the_selected_base_nodes(timesteps, experts, indices, steps, expected):
+    torch.manual_seed(0)
+    grid_cfg = StudentGridConfig(
+        steps=experts, grid_type="explicit", grid_kwargs={"timesteps": timesteps, "indices": indices}
+    )
+    net = _randomize_adapters(_ToyPTD(student_grid_cfg=grid_cfg, lora_rank=2, curve_terms=2))
+    assert net.ptd_hops == experts
+    model = _model(net, "ode")
+    hops = []
+    handle = net.register_forward_hook(lambda module, args, output: hops.append(module._hop_ref.hop))
+    try:
+        with set_temp_global_vars({"STUDENT_STEPS": steps}):
+            model.generator_fn(net, _state())
+    finally:
+        handle.remove()
+    assert hops == expected
+
+
 # ---------------------------------------------------------------------------
 # Curvature-head inner loop
 # ---------------------------------------------------------------------------

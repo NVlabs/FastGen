@@ -33,6 +33,7 @@ Handles both unimodal (plain tensor) and multimodal (dict-of-tensors) inputs.
 
 from __future__ import annotations
 
+import bisect
 import time
 from typing import Any, Callable, Dict, TYPE_CHECKING
 
@@ -237,6 +238,24 @@ class PTDModel(FastGenModel):
             mean_velocity,
         )
 
+    @staticmethod
+    def _owning_hop(net: FastGenNetwork, step_index: int, num_steps: int) -> int:
+        """The expert that owns the start of interval ``step_index`` of a ``num_steps``-step student grid.
+
+        With one step per expert, that is the interval's own expert. On an anchored student grid, the
+        intervals of another step count start on nodes of the base grid that the scheduler selects
+        (``grid_kwargs.indices`` included), and the owner is the expert whose hop contains that node. An
+        unanchored grid shares no nodes across step counts, so its intervals map to the experts in proportion.
+        """
+        hops = net.ptd_hops
+        scheduler = net.noise_scheduler
+        base_steps = scheduler.student_base_steps
+        if num_steps == hops or base_steps is None or num_steps > base_steps:
+            return step_index * hops // num_steps
+        expert_nodes = scheduler.student_grid_indices(hops).tolist()
+        start = int(scheduler.student_grid_indices(num_steps)[step_index])
+        return bisect.bisect_right(expert_nodes, start) - 1
+
     def _advance_student_step(
         self,
         net: FastGenNetwork,
@@ -256,7 +275,7 @@ class PTDModel(FastGenModel):
             state,
             t,
             condition=condition,
-            hop=step_index * net.ptd_hops // num_steps,
+            hop=self._owning_hop(net, step_index, num_steps),
             fwd_pred_type="flow",
         )
         return self._transition(net, state, mean_velocity, t, t_next)
