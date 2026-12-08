@@ -2,7 +2,7 @@
 
 Training methods for fast single-step or few-step generation from diffusion models.
 
-**Multimodal distillation:** DMD2, PDD, and SFT natively support multimodal data (e.g., joint video+audio). When the input is a dict of tensors (e.g., `{"video": ..., "audio": ...}`), losses are computed independently per modality and summed automatically. Per-modality CFG scales can be specified as a dict (e.g., `guidance_cfg.cfg.scale={"video": 3.0, "audio": 7.0}`).
+**Multimodal distillation:** DMD2, PDD, PTD, and SFT natively support multimodal data (e.g., joint video+audio). When the input is a dict of tensors (e.g., `{"video": ..., "audio": ...}`), losses are computed independently per modality and summed automatically. Per-modality CFG scales can be specified as a dict (e.g., `guidance_cfg.cfg.scale={"video": 3.0, "audio": 7.0}`).
 
 ## Methods Overview
 
@@ -16,6 +16,7 @@ Training methods for fast single-step or few-step generation from diffusion mode
 | | | KD | [`KDModel`](trajectory_matching/KD.py) | Learn from pre-computed trajectories | [Luhman & Luhman (2021)](https://arxiv.org/abs/2101.02388) |
 | | | CausalKD | [`CausalKDModel`](trajectory_matching/KD.py) | Causal version of KD | [Yin et al. (2024)](https://arxiv.org/abs/2412.07772), [Zhu et al. (2026)](https://arxiv.org/abs/2602.02214) |
 | | | PDD | [`PDDModel`](trajectory_matching/pdd.py) | Predict multiple trajectory velocities per network evaluation | [Shaul et al. (2026)](https://arxiv.org/abs/2607.26004) |
+| | | PTD | [`PTDModel`](trajectory_matching/ptd.py) | Per-step experts fit to teacher reads on the student's own path | [Feng et al. (2026)](https://arxiv.org/abs/2610.11498) |
 | **Distribution Matching** | [README](distribution_matching/README.md) | DMD2 | [`DMD2Model`](distribution_matching/dmd2.py) | VSD + GAN distillation | [Yin et al. (2024)](https://arxiv.org/abs/2405.14867) |
 | | | f-distill | [`FdistillModel`](distribution_matching/f_distill.py) | f-divergence weighted DMD2 | [Xu et al. (2025)](https://arxiv.org/abs/2502.15681) |
 | | | LADD | [`LADDModel`](distribution_matching/ladd.py) | Pure adversarial distillation | [Sauer et al. (2024)](https://arxiv.org/abs/2403.12015) |
@@ -35,12 +36,15 @@ good rule of thumb.
   best checkpoint and consider early stopping when quality regresses.
 - **[PDD](trajectory_matching/README.md#pdd-parallel-decoding-distillation):** trajectory matching for teacher
   fidelity, diversity and more stable training, typically at 4–8 NFE.
+- **[PTD](trajectory_matching/README.md#ptd-parametric-trajectory-distillation):** trajectory matching with one
+  adapter set per step on a frozen trunk that is also the teacher, at a fixed NFE of 4–6 and about a hundred updates.
 
 **Data-free DMD2 and PDD:** use backward simulation instead of noising real data. Start with
 `model.backward_simulation="staggered"` and
 [`CarryCallback`](../callbacks/carry.py); respect the [rollout phase constraints](backward_simulation.py).
 For DMD2, enable VSD and explicitly disable GAN (`model.gan_loss_weight_gen=0`). Both still require a teacher and task
-conditioning, including source media or cached conditions for I2I/V2V.
+conditioning, including source media or cached conditions for I2I/V2V. PTD is always data-free and lockstep
+(`"synced"`) and takes no rollout setting.
 
 ### Causal distillation pipeline
 

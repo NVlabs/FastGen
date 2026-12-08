@@ -183,3 +183,31 @@ those heads to advance several base-grid intervals.
 Tensor and multimodal dict inputs are supported; modality losses are summed.
 
 **Configs:** [`DiT/config_pdd_repa_xl.py`](../../configs/experiments/DiT/config_pdd_repa_xl.py), [`QwenImage/config_pdd.py`](../../configs/experiments/QwenImage/config_pdd.py), [`WanT2V/config_pdd.py`](../../configs/experiments/WanT2V/config_pdd.py), [`WanT2V/config_pdd_14b.py`](../../configs/experiments/WanT2V/config_pdd_14b.py), [`LTX2/config_pdd_ltx23.py`](../../configs/experiments/LTX2/config_pdd_ltx23.py), [`LTX2/config_pdd_ltx23_audio.py`](../../configs/experiments/LTX2/config_pdd_ltx23_audio.py), [`MiniMaxH3/config_pdd.py`](../../configs/experiments/MiniMaxH3/config_pdd.py)
+
+---
+
+## PTD (Parametric Trajectory Distillation)
+
+**File:** [`ptd.py`](ptd.py) | **Reference:** [Feng et al. (2026)](https://arxiv.org/abs/2610.11498)
+
+PTD trains one expert per interval ("hop") of the student grid: a LoRA and two output heads on a frozen trunk that,
+with the adapters off, is also the teacher. One forward predicts the hop's mean velocity and a few curvature
+coefficients, which together parameterize the student's path over the hop. The teacher is read twice on that path and
+the student's velocity profile is fit to the two reads; on the last hop the mean velocity regresses a teacher Euler
+march instead. Sampling takes one step per hop with the mean velocity; the curvature head is a training scaffold.
+Training is data-free and lockstep: every rank trains the same hop in an iteration and the end of the hop is carried
+to the next one with [`CarryCallback`](../../callbacks/carry.py).
+
+**Key Parameters:**
+
+- `student_grid_cfg`: The hops. `steps` is both the number of experts and the default NFE; the `STUDENT_STEPS` override changes the NFE alone.
+- `net.lora_rank`, `net.curve_terms`: Rank of the per-hop LoRA and number of curvature coefficients of a network built with [`make_ptd`](../../networks/utils/ptd_mixin.py).
+- `student_sample_type`: Hop transition in training and sampling. `"ode"` takes the Euler step; `"sde"` (default) keeps the hop's clean endpoint (`flow_to_x0` of the mean velocity at the hop's start) and draws the noise of the next node afresh, at every transition but the last.
+- `loss_config.march_last_hop`, `loss_config.march_steps`, `loss_config.march_shift`: Teacher march on the last hop, its number of Euler steps and the time shift under which its nodes are uniform.
+- `loss_config.inner_steps`, `loss_config.inner_lr`: Adam steps on the trained hop's curvature head after every optimizer step (`0` disables them). Their least-squares statistics need IEEE float32 matmuls, the default `trainer.tf32_matmul=False`.
+- `loss_config.modality_lossnorm`: Divide each modality's loss by its own detached value.
+- `teacher`: Leave unset; the teacher is the student's trunk with the adapters disabled.
+
+Tensor and multimodal dict inputs are supported. Checkpoints of the released PTD students use the same adapter layout.
+
+**Configs:** [`WanT2V/config_ptd.py`](../../configs/experiments/WanT2V/config_ptd.py), [`WanT2V/config_ptd_14b.py`](../../configs/experiments/WanT2V/config_ptd_14b.py), [`MiniMaxH3/config_ptd.py`](../../configs/experiments/MiniMaxH3/config_ptd.py), [`MiniMaxH3/config_ptd_6step.py`](../../configs/experiments/MiniMaxH3/config_ptd_6step.py)
