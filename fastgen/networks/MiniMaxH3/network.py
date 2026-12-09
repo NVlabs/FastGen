@@ -411,6 +411,23 @@ def _align_waveform_length(audio: torch.Tensor, num_samples: int) -> torch.Tenso
     return audio
 
 
+def _video_decoder_input_projection(self: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Keep native FP32 projection math and the rounding before FP32 register concatenation."""
+    with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+        projected = nn.functional.linear(hidden_states.to(self.weight.dtype), self.weight, self.bias)
+    # Native H3 first restores the incoming activation dtype, then concatenates
+    # FP32 register tokens. Preserve both steps; Diffusers 0.42 casts the registers
+    # to the projection output dtype instead of allowing that promotion.
+    return projected.to(hidden_states.dtype).to(self.weight.dtype)
+
+
+def _video_decoder_output_projection(self: nn.Linear, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Native H3 also disables autocast for the final pixel projection."""
+    with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+        projected = nn.functional.linear(hidden_states.to(self.weight.dtype), self.weight, self.bias)
+    return projected.to(hidden_states.dtype)
+
+
 class MiniMaxH3VAE(FastGenModule):
     """VAE wrapper for MiniMax-H3's video and audio latents.
 
@@ -440,6 +457,9 @@ class MiniMaxH3VAE(FastGenModule):
         self._video_vae: AutoencoderKLMiniMaxH3 = AutoencoderKLMiniMaxH3.from_pretrained(
             os.path.join(model_root, "vae")
         )
+        decoder = self._video_vae.decoder
+        decoder.proj_in.forward = types.MethodType(_video_decoder_input_projection, decoder.proj_in)
+        decoder.proj_out.forward = types.MethodType(_video_decoder_output_projection, decoder.proj_out)
         if enable_tiling:
             self._video_vae.enable_tiling(
                 tile_sample_min_height=tile_sample_min_size,
@@ -1020,26 +1040,23 @@ class MiniMaxH3(FastGenNetwork):
         latent_width: int,
         num_audio_latents: int,
     ) -> List[Dict[str, torch.Tensor]]:
-        """Split packed feature rows ``[B, N, inner_dim]`` into per-modality grids.
+        """Split packed feature rows ``[B, N, inner_dim]`` into per-modality token grids.
 
-        Restores each modality the way ``forward`` restores the output heads: video to
-        ``[B, inner_dim // prod(patch_size), F, H, W]``, audio to ``[B, inner_dim, 2, L]``.
-        Conditioning video rows are dropped -- they are inputs, not generated content.
+        Each row keeps its ``inner_dim`` channels, which hold no patch layout: video rows go onto their
+        frame-major, row-major token grid ``[B, inner_dim, F / p_t, H / p_h, W / p_w]`` and audio rows onto
+        ``[B, inner_dim, 2, L]``. Conditioning video rows are dropped -- they are inputs, not generated content.
         """
+        patch_t, patch_h, patch_w = self.patch_size
         unpatchified: List[Dict[str, torch.Tensor]] = []
         for feat in features:
             video_rows = feat.index_select(1, layout.video_indices)[:, layout.num_condition_video_rows :]
-            # Read the channel count off the tensor, as the output path does, so a widened inner
-            # dimension flows through unchanged.
-            channels = video_rows.shape[-1] // math.prod(self.patch_size)
-            video = unpatchify_video_tokens(
-                video_rows.flatten(0, 1),
-                num_latent_frames,
-                latent_height,
-                latent_width,
-                channels,
-                self.patch_size,
-            )
+            video = video_rows.reshape(
+                video_rows.shape[0],
+                num_latent_frames // patch_t,
+                latent_height // patch_h,
+                latent_width // patch_w,
+                video_rows.shape[-1],
+            ).permute(0, 4, 1, 2, 3)
             audio = _unpack_audio_latents(feat.index_select(1, layout.audio_indices), num_audio_latents)
             unpatchified.append({"video": video, "audio": audio})
         return unpatchified
@@ -1351,7 +1368,7 @@ class MiniMaxH3(FastGenNetwork):
                 are required: MiniMax-H3 runs both output heads over one sequence.
             t: Shared timestep ``[B]`` in FastGen's convention (``0`` clean).
             condition: See the class docstring.
-            unpatchify_features: Return features as ``{"video": [B, C, F, H, W],
+            unpatchify_features: Return features on their token grids, ``{"video": [B, C, F, H / 2, W / 2],
                 "audio": [B, C, 2, L]}`` per layer, which ``CompositeDiscriminator`` consumes.
                 ``False`` returns the raw packed rows ``[B, N, inner_dim]``.
             skip_layers: Transformer layer indices to skip entirely (SLG).

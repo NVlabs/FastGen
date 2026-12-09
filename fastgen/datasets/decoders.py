@@ -188,19 +188,21 @@ def _decode_aligned_audio(
             sr = stream.rate or stream.codec_context.sample_rate
             audio_start_sec = _stream_start_sec(stream)
             # Keep the source layout; ``_downmix_to_stereo`` applies the reference channel handling.
-            resampler = av.AudioResampler(format="fltp", layout=None, rate=sr)
+            # Packed float avoids PyAV's eight-plane array-access failure for 7.1 audio.
+            resampler = av.AudioResampler(format="flt", layout=None, rate=sr)
             for index, frame in enumerate(container.decode(stream)):
                 if index == 0 and frame.time is not None:
                     audio_start_sec = float(frame.time)  # sample 0 of the decoded audio sits here
                 for resampled in resampler.resample(frame):
-                    arrays.append(resampled.to_ndarray())
+                    arrays.append(resampled.to_ndarray().reshape(-1, len(resampled.layout.channels)).T)
             for resampled in resampler.resample(None):
-                arrays.append(resampled.to_ndarray())
+                arrays.append(resampled.to_ndarray().reshape(-1, len(resampled.layout.channels)).T)
     except Exception:
         return None, None
     if not arrays or sr is None:
         return None, None
-    full_audio = _downmix_to_stereo(np.concatenate(arrays, axis=1))  # [2, total_samples]
+    # Restore the contiguous channel-first layout used by planar decoding before the shared downmix.
+    full_audio = _downmix_to_stereo(np.ascontiguousarray(np.concatenate(arrays, axis=1)))  # [2, total_samples]
 
     # Offset of the first kept video frame into the decoded audio; a negative offset means the audio
     # starts later than the video, so lead in with silence.

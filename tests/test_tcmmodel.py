@@ -12,6 +12,9 @@ from fastgen.configs.config_utils import override_config_with_opts
 from fastgen.methods import TCMModel
 import fastgen.methods.trajectory_matching.TCM as TCM_module
 from fastgen.methods.trajectory_matching.TCM import TCMPrecond
+from fastgen.utils.tensor import expand_like
+from fastgen.utils.tree_utils import per_modality, randn_like
+from tests.test_cmmodel import _assert_trains_both_heads, _joint_kandinsky6_config, _joint_kandinsky6_data
 from tests.utils import RunIf, check_grad_zero, run_distributed_test
 from fastgen.configs.instantiate import instantiate
 
@@ -34,17 +37,14 @@ class MockNetwork(torch.nn.Module):
         self.linear = torch.nn.Linear(1, 1)
 
     def forward(self, x_t, t, condition=None, fwd_pred_type="x0", **kwargs):
-        # Return tensor with same shape as input but with modified values
+        # Return a tensor (or a dict of them) with the shape of the input but with modified values
         # to distinguish between teacher and student outputs
         if self.training:
             # simulate randomness, e.g., from dropout layers
-            scale = torch.randn_like(x_t)
-            x_t = x_t * scale
+            x_t = per_modality(torch.mul, x_t, randn_like(x_t))
 
-        if hasattr(self, "_is_teacher"):
-            return x_t * 0.5  # Teacher returns scaled input
-        else:
-            return x_t * 2.0  # Student returns different scaled input
+        # Teacher and student return differently scaled inputs
+        return per_modality(torch.mul, x_t, 0.5 if hasattr(self, "_is_teacher") else 2.0)
 
 
 @pytest.fixture
@@ -154,6 +154,43 @@ def test_single_train_step_empty_loss_subset_is_finite(get_model_data, boundary_
     assert loss_map[empty_subset_loss].item() == 0.0
     assert not loss_map[empty_subset_loss].requires_grad
     loss_map["total_loss"].backward()
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_single_train_step_splits_each_modality_loss_at_the_boundary(get_model_data, monkeypatch, multimodal):
+    """Each modality's per-sample loss splits into the mean over regular samples and the mean over the boundary
+    samples at transition_t, which the total weights by w_boundary; a plain tensor keeps its unprefixed loss keys."""
+    model, _ = get_model_data
+    model.config.boundary_prob = 0.5
+    per_sample = torch.tensor([1.0, 2.0, 4.0, 8.0], dtype=torch.float64, device=model.device)
+    losses = {"video": per_sample, "audio": 3 * per_sample} if multimodal else per_sample
+    sampled = {}
+
+    def compute_cm_loss(net, real_data, t, condition=None, neg_condition=None):
+        sampled["t"] = t
+        return losses, per_modality(lambda loss: loss / 10, losses), real_data
+
+    monkeypatch.setattr(model, "_compute_cm_loss", compute_cm_loss)
+    torch.manual_seed(0)
+    loss_map, _ = model.single_train_step({"real": torch.randn(4, 3, 2, 2, device=model.device)}, 0)
+
+    boundary = sampled["t"] == model.config.transition_t
+    assert boundary.sum() == 2
+    prefixed = {"video_": losses["video"], "audio_": losses["audio"]} if multimodal else {"": losses}
+    names = ("cm_loss", "loss_boundary", "unweighted_cm_loss")
+    assert set(loss_map) == {prefix + name for prefix in prefixed for name in names} | {"total_loss"}
+    total = 0
+    for prefix, loss in prefixed.items():
+        cm_loss, loss_boundary = loss[~boundary].mean(), loss[boundary].mean()
+        torch.testing.assert_close(loss_map[prefix + "cm_loss"], cm_loss, rtol=0, atol=0)
+        torch.testing.assert_close(loss_map[prefix + "loss_boundary"], loss_boundary, rtol=0, atol=0)
+        torch.testing.assert_close(
+            loss_map[prefix + "unweighted_cm_loss"], (loss / 10)[~boundary].mean(), rtol=0, atol=0
+        )
+        total = total + cm_loss + model.config.w_boundary * loss_boundary
+    # The unimodal total is bit-for-bit the former cm_loss + w_boundary * loss_boundary.
+    exact = {} if multimodal else dict(rtol=0, atol=0)
+    torch.testing.assert_close(loss_map["total_loss"], total, **exact)
 
 
 @pytest.mark.parametrize("is_boundary", [False, True])
@@ -290,6 +327,59 @@ def test_tcm_precond_forward_mixed_stages(get_tcm_precond_setup):
         assert torch.allclose(pred_grad, pred_no_grad, atol=1e-6)
 
 
+def test_tcm_precond_blends_each_modality(get_tcm_precond_setup):
+    """A ``{"video", "audio"}`` state takes each modality's second-stage samples from the student."""
+    tcm_precond, x_t, t, condition = get_tcm_precond_setup
+    tcm_precond.eval()
+    state = {"video": x_t, "audio": torch.randn(x_t.shape[0], 6, 5, device=x_t.device)}
+
+    with torch.no_grad():
+        output = tcm_precond(state, t, condition=condition)
+
+    # t = [1.0, 1.5, 2.5, 3.0] with transition_t = 2.0: teacher (x 0.5), then student (x 2.0)
+    scale = torch.tensor([0.5, 0.5, 2.0, 2.0], device=x_t.device)
+    assert set(output) == set(state)
+    for key, value in state.items():
+        torch.testing.assert_close(output[key], value * expand_like(scale, value))
+
+
+@pytest.mark.parametrize("use_cd", [False, True])
+def test_joint_kandinsky6_step_has_losses_per_modality(tmp_path, use_cd):
+    """TCM on a ``{"video", "audio"}`` state reports consistency and boundary losses per modality, trains both
+    output heads and leaves the frozen stage-1 model without gradients."""
+    config = importlib.import_module("fastgen.configs.methods.config_tcm").create_config()
+    instance = _joint_kandinsky6_config(config.model, tmp_path)
+    instance.loss_config.use_cd = use_cd
+    instance.transition_t = 0.3  # in the network's rectified-flow time
+    instance.sample_t_cfg.min_t = instance.transition_t
+    instance.sample_t_cfg.max_t = 1.0
+    instance.boundary_prob = 0.5
+    model = TCMModel(instance)
+    model.on_train_begin()
+    model.ratio = 0.9
+    second_stage = []
+    model.net_tcm.register_forward_pre_hook(lambda module, args: second_stage.append(args[1] >= module.transition_t))
+
+    torch.manual_seed(0)
+    loss_map, outputs = model.single_train_step(_joint_kandinsky6_data(), 0)
+
+    # The student pass is second stage; the target pass blends the stage-1 model's outputs with the student's.
+    student_pass, target_pass = second_stage
+    assert student_pass.all() and target_pass.any() and not target_pass.all()
+    modalities, names = ("video", "audio"), ("cm_loss", "loss_boundary", "unweighted_cm_loss")
+    assert set(loss_map) == {f"{modality}_{name}" for modality in modalities for name in names} | {"total_loss"}
+    assert all(torch.isfinite(value) and value > 0 for value in loss_map.values())
+    total = sum(
+        loss_map[f"{modality}_cm_loss"] + instance.w_boundary * loss_map[f"{modality}_loss_boundary"]
+        for modality in modalities
+    )
+    torch.testing.assert_close(loss_map["total_loss"], total)
+    assert set(outputs["gen_rand_train"]) == set(modalities)
+    loss_map["total_loss"].backward()
+    _assert_trains_both_heads(model.net)
+    assert all(parameter.grad is None for parameter in model.cm_teacher.parameters())
+
+
 def _tiny_edm2_tcm():
     """A synthetic stage-1 state, not a trained consistency checkpoint."""
     instance = importlib.import_module("fastgen.configs.experiments.EDM2.config_tcm_s").create_config().model
@@ -382,3 +472,81 @@ def _tcm_teacher_storage_fsdp_worker(rank, world_size):
 def test_tcm_teacher_preserves_fp32_state_with_fp16_compute_fsdp():
     result = run_distributed_test(_tcm_teacher_storage_fsdp_worker, world_size=2, timeout=120)
     assert result["passed"]
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("expanded", [False, True])
+def test_tcm_blending_preserves_teacher_storage_and_student_backward(multimodal, expanded):
+    """A teacher may return a detached view; blending must not mutate it or the student input."""
+
+    class ViewTeacher(MockNetwork):
+        def forward(self, x_t, t, **kwargs):
+            def view(value):
+                value = value.detach()
+                return value[:1].expand_as(value) if expanded else value
+
+            return per_modality(view, x_t)
+
+    class SquareStudent(MockNetwork):
+        def forward(self, x_t, t, **kwargs):
+            return per_modality(torch.square, x_t)
+
+    value = torch.arange(1.0, 9.0).reshape(4, 2).requires_grad_()
+    state = {"video": value, "audio": (value.detach() + 1).requires_grad_()} if multimodal else value
+    before = per_modality(lambda tensor: tensor.detach().clone(), state)
+    teacher = ViewTeacher(None)
+    student = SquareStudent(None)
+    net = TCMPrecond(teacher, student, transition_t=2.0)
+    t = torch.tensor([1.0, 1.5, 2.5, 3.0])
+    output = net(state, t)
+
+    def check(actual, original, result):
+        torch.testing.assert_close(actual, original, rtol=0, atol=0)
+        target = original.clone()
+        if expanded:
+            target[:2] = original[:1]
+        target[2:] = original[2:].square()
+        torch.testing.assert_close(result, target, rtol=0, atol=0)
+        result.sum().backward()
+        expected_grad = torch.zeros_like(original)
+        expected_grad[2:] = 2 * original[2:]
+        torch.testing.assert_close(actual.grad, expected_grad, rtol=0, atol=0)
+
+    per_modality(check, state, before, output)
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("view", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_tcm_teacher_identity_or_view_remains_gradient_free(multimodal, view, mixed):
+    """The frozen branch must detach even a teacher returning its input or a view."""
+
+    class IdentityTeacher(MockNetwork):
+        def forward(self, x_t, t, **kwargs):
+            return per_modality(lambda value: value.view_as(value) if view else value, x_t)
+
+    class SquareStudent(MockNetwork):
+        def forward(self, x_t, t, **kwargs):
+            return per_modality(torch.square, x_t)
+
+    value = torch.arange(1.0, 9.0).reshape(4, 2).requires_grad_()
+    state = {"video": value, "audio": (value.detach() + 1).requires_grad_()} if multimodal else value
+    net = TCMPrecond(IdentityTeacher(None), SquareStudent(None), transition_t=2.0)
+    time = torch.tensor([1.0, 1.5, 2.5, 3.0]) if mixed else torch.ones(4)
+    output = net(state, time)
+
+    def check(source, result):
+        expected = source.detach().clone()
+        if mixed:
+            expected[2:] = expected[2:].square()
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        assert result.requires_grad == mixed
+        if mixed:
+            result.sum().backward()
+            expected_gradient = torch.zeros_like(source)
+            expected_gradient[2:] = 2 * source.detach()[2:]
+            torch.testing.assert_close(source.grad, expected_gradient, rtol=0, atol=0)
+        else:
+            assert source.grad is None
+
+    per_modality(check, state, output)

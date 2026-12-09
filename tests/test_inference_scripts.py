@@ -1012,6 +1012,7 @@ class _InferenceModel:
     prepare_batch = FastGenModel.prepare_batch
 
     def __init__(self, net, input_shape):
+        self.config = SimpleNamespace(inference=True)
         self.net = net
         self.net_preprocessors = net
         self.input_shape = input_shape
@@ -1107,7 +1108,10 @@ def _patch_inference_runtime(monkeypatch, module, model, tmp_path, teacher_overr
 
 
 def _training_conditioning(model, data):
-    return model.prepare_batch(data)
+    from fastgen.utils.basic_utils import attr_override
+
+    with attr_override(model, "config.inference", False):
+        return model.prepare_batch(data)
 
 
 def _assert_default_or_explicit_steps(sample_call, sample_steps):
@@ -1876,6 +1880,8 @@ CASES = [
     InferenceCase("MiniMaxH3/config_sft.py", "video", multimodal=True),
     InferenceCase("MiniMaxH3/config_dmd2.py", "video", multimodal=True),
     InferenceCase("MiniMaxH3/config_sft.py", "video", "contextual_text", multimodal=True),
+    InferenceCase("Kandinsky6/config_dmd2_t2va.py", "video", multimodal=True),
+    InferenceCase("Kandinsky6/config_dmd2_i2va.py", "video", "i2v", multimodal=True),
     # CausVid owns the distilled multi-segment path; causal SFT uses its network sampler.
     InferenceCase("WanT2V/config_causvid.py", "video", extrapolate=True),
     InferenceCase("WanI2V/config_sft_causal_wan22_5b.py", "video", "i2v"),
@@ -1921,10 +1927,16 @@ class _RandomVAE(FastGenModule):
         super().__init__()
         self.latent_compression_factors = latent_compression_factors
         self.scale = torch.nn.Parameter(torch.randn(()), requires_grad=False)
+        self.video_encodings = []
 
     def encode(self, value, **kwargs):
         del kwargs
         return (value.to(self.precision_model) * self.scale).to(value.dtype)
+
+    def encode_video(self, value):
+        encoded = self.encode(value.unsqueeze(2) if value.ndim == 4 else value)
+        self.video_encodings.append(encoded.detach().clone())
+        return encoded
 
     def decode(self, value, **kwargs):
         del kwargs
@@ -1947,6 +1959,8 @@ class _RandomStudentMixin:
         self.case = case
         self.latent_compression_factors = (1, 1) if case.script == "image" else (1, 1, 1)
         self.is_image_edit = case.conditioning == "image_edit"
+        if case.config.startswith("Kandinsky6/"):
+            self.image_conditioned = case.conditioning == "i2v"
         self.fps = 24.0
         self.scale = torch.nn.Parameter(torch.randn(()))
         self.forward_records: list[dict[str, Any]] = []
@@ -2014,6 +2028,10 @@ class _RandomStudentMixin:
         if mode == "camera_i2v":
             assert data["camera_poses"].dtype == torch.float32
             assert data["camera_intrinsics"].dtype == torch.float32
+        if self.case.config.startswith("Kandinsky6/"):
+            from fastgen.networks.Kandinsky6.network import Kandinsky6
+
+            return Kandinsky6.build_conditioning(self, data, input_shape=input_shape, precision=precision)
         if mode == "contextual_text":
             # Like MiniMax-H3 FL2VA, encode the raw prompts inside the builder together with task context.
             encoder = self.preprocessors["text_encoder"]
@@ -2257,6 +2275,13 @@ def test_random_student_inference_for_representative_config(case, tmp_path, monk
         # The script must not pre-encode a negative that a context-dependent builder cannot reuse.
         assert student.preprocessors["text_encoder"].encode_calls == 2
         assert student.conditioning_records[-1]["neg_condition_raw"] == ["negative"]
+    if case.config.startswith("Kandinsky6/") and case.conditioning == "i2v":
+        encodings = student.preprocessors["vae"].video_encodings
+        assert len(encodings) == 1
+        for record in student.forward_records:
+            reference = record["condition"]["reference_latents"]
+            assert reference.dtype == model.precision
+            torch.testing.assert_close(reference, encodings[0].to(model.precision), atol=0, rtol=0)
 
 
 # ---------------------------------------------------------------------------
@@ -2654,7 +2679,7 @@ def test_student_generator_uses_the_globally_resolved_default_steps():
 
     model = object.__new__(_StudentLoopHarness)
     torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(student_sample_type="ode")
+    model.config = SimpleNamespace(student_sample_type="ode", inference=False)
     model.precision_amp_infer = None
     net = RecordingNet()
     noise = torch.ones(2, 1)
